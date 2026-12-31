@@ -33,10 +33,19 @@ def valid(s, now):
                  type(s['finished']) is int and s['start'] <= s['finished'] <= now))
 
 
+def times(s):
+    result = {k:s.get(k) for k in ('cook','start','finished')}
+    if type(s.get('rest_seconds')) is int and s['rest_seconds'] >= 0:
+        result['rest_seconds'] = s['rest_seconds']
+    if s.get('revealed'):
+        result['revealed'] = True
+    return result
+
+
 def save(s, path=CLOCK):
     path.parent.mkdir(parents=True,exist_ok=True)
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps({k:s.get(k) for k in ('cook','start','finished')}),encoding='utf-8')
+    tmp.write_text(json.dumps(times(s)),encoding='utf-8')
     tmp.replace(path)
 
 
@@ -46,14 +55,18 @@ def bot_clock(name, now, directory=LOCAL):
     for path in directory.glob('*-*.json'):
         s = load(path)
         if s.get('cook') == name and s.get('channel') and valid(s,now):
-            sessions.append({k:s.get(k) for k in ('cook','start','finished')})
+            sessions.append(times(s))
     return sessions[0] if len(sessions)==1 else None
 
 
 def project(s, f, now):
     end = s.get('finished')
     result = {'elapsed':display((end or now)-s['start']), 'probe':'—', 'cavity':'—'}
-    if end:
+    if end and 'rest_seconds' in s:
+        result.update(note='Rested   ·   '+display(s['rest_seconds']), state='SERVED')
+    elif end and s.get('revealed'):
+        result.update(note='Rest time unrecorded', state='SERVED')
+    elif end:
         result.update(note='Resting   ·   '+display(now-end), state='PULLED')
     elif f.get('cook') and f['cook'] != s['cook']:
         result.update(note='New log detected. Choose Set start to use it.', state='PRIOR COOK')

@@ -37,32 +37,52 @@ Before sharing, **Mark pulled** freezes elapsed time and starts a rest timer loc
 3. Under **Bot**, keep Require OAuth2 Code Grant and all privileged intents off. Leave Interactions Endpoint URL empty. Save changes. You need Manage Server to install the bot. [Discord setup](https://docs.discord.com/developers/quick-start/getting-started) · [Gateway interactions](https://docs.discord.com/developers/interactions/overview)
 4. Start **RUN-BRISKET-BOT.cmd**. On the Bot tab, generate a token for this new application with **Reset Token**. Paste it only into the masked Connect Brisket Bot window. Resetting an existing token invalidates it. Keep a copy in your password manager for restarts. Never paste it into chat. No application secret, public key, or SmartHQ credentials are required.
 5. If needed, use **Open Discord invite**, select your server and approve installation. Choose the server in the local picker and register commands there. This updates that app’s server commands. Use a dedicated application.
-6. In a regular text channel your friends can see, type **/setup** and enter the actual cook start in 24-hour time on the smoker PC, for example **05:00**. Use the most recent occurrence in the past 24 hours. Only the app owner can start sharing, finish, or stop. This publishes the dashboard plus automatic milestone and stall messages in that channel.
+6. In a regular text channel your friends can see, type **/setup** and enter the actual cook start in 24-hour time on the smoker PC, for example **05:00**. Use the most recent occurrence in the past 24 hours. Only the app owner can manage the cook. This publishes the dashboard plus automatic milestone and stall messages in that channel.
 
-## During a cook
+## From first smoke to the reveal
 
-The shared dashboard shows **Started**, **Elapsed time**, measured temperatures and the recent trend above a graph of the probe and cavity readings. The bot checks for changes every 30 seconds and updates the graph on the same message as new samples arrive. Gaps mark stale or unavailable readings. After **/finish**, the graph stops at the actual pull time and the dashboard shows the final duration and standings.
+After updating, restart **RUN-BRISKET-BOT.cmd** and register the commands on the same server. Existing cooks keep their guesses and recorded pull time. For a previously finished cook, use **/details** and **/reveal** before starting another log. Enter the actual rest in minutes if known. Missing rest times stay unrecorded.
 
-| Command | Result |
+| Stage | Host action | What friends see |
+| --- | --- | --- |
+| Smoking | **/setup** with the start time, then **/details** | Measured temperatures, elapsed time, graph, prep notes and locked guesses |
+| Checking tenderness | **/check** and select a button | Latest check with its time and next reminder |
+| Resting | **/finish** with confirmation, or confirm a tender check | Pull time and temperature, fixed cook duration, running rest timer, final graph and winners |
+| The reveal | **/reveal** with optional photos and verdict | Finished recap on the same dashboard and five star buttons |
+
+### Host controls
+
+- **/setup** defaults to brisket. Pork shoulder, ribs, chicken and Other are available on first setup. Those profiles skip brisket milestones. Set **check_at** for one custom temperature reminder in °F. These options affect the Discord bot only. The standalone monitor retains its own alert settings.
+- **/details** accepts a name, cut, weight including units, wood, wrap and notes. For example, enter “Sunday smoke”, “Point”, “5 lb”, “Oak” and “Foil with tallow”. Edit individual fields or enter a dash to clear one. Everything entered here is public in this channel.
+- **/check** opens private buttons. **Still firm** schedules a 20-minute reminder. **Almost there** schedules 10 minutes. **Probe tender** cancels the reminder and offers a separate pull confirmation. Each new selection replaces the previous reminder. The bot saves the check time, result and fresh probe reading when available. A reminder survives restart and fires on the next available check if overdue. Pulling or pausing cancels it.
+- **/finish** records the pull now. Enter **final_f** to supply a measured temperature manually. The bot otherwise takes a fresh reading from this cook. Missing readings stay unrecorded. It announces winners once and keeps the rest timer on the dashboard. The matching local clock follows along.
+- **/reveal** ends the rest and opens voting. Optional **whole** and **sliced** uploads are public. Add a **verdict**, or enter **rest_minutes** and **final_f** to correct the recap. Run it again to replace a photo or add the second one. The first rest duration stays fixed unless explicitly corrected. Upload still JPEG, PNG or WebP images up to 8 MiB and 25 megapixels each. The bot re-encodes them without metadata. The original uploads also go to Discord.
+- **/stop** pauses sharing. To resume a paused, finished cook, run **/setup** with no arguments in its original channel, even with the monitor offline. Pull time and guesses stay locked. Earlier messages and attachments can remain visible. Switching channels on a paused active cook clears guesses, checks and prep notes. A new monitor log needs a fresh **/setup**. Finish and reveal the previous cook first to capture it in full. Starting another log retires the previous dashboard controls.
+
+### Community and history
+
+| Command or control | Result |
 | --- | --- |
-| /brisket | Probe, cavity, source times and current trend |
-| /graph | Temperature history since the monitor started, with gaps for missing measurements |
-| /howlong | Time on the smoker |
-| /stall | Possible stall or current rate when enough data exists |
-| /guess minutes | One locked guess per person, 1–1440 minutes from now. Your name and time appear on the shared dashboard. |
-| /leaderboard | Optional private copy of all predictions or final standings |
-| /help | Command guide |
-| /setup started | Share this monitor session and its history, or correct its start time |
-| /finish confirm:True | Record the pull time now, close guessing and post results. Ties share the win. |
-| /stop | Pause sharing without stopping the smoker monitor. Existing messages may remain. Resuming in a different channel clears the guesses. |
+| /brisket · /graph | Current card or measured temperature graph |
+| /howlong · /stall | Time on the smoker or recent trend |
+| /guess minutes | One public, locked guess per person, 1–1440 minutes from now |
+| /leaderboard | Private list of all guesses or final results. Tied closest guesses all win. |
+| 1–5 ★ | Rate the current reveal. Choose again to replace your vote. Only the average and count appear publicly. |
+| /history | Completed cooks in this channel, newest first. Use **number** for a recap, photos, graph and check log. |
+| /compare | Select a historical **number** to compare against the current cook. Set **against** to compare two historical numbers. Curves align by time since each cook began. |
+| /alltime | Rank guessers by wins and then smallest error across completed cooks in this channel. |
+| /badges | Earn Sharpshooter within 60 seconds, Closest guess for a win, Repeat champion for two wins and Regular for three entries. |
+| /help | Private command guide |
 
-The dashboard lists guesses from earliest to latest, with times displayed in each viewer’s time zone. New guesses appear on the next 30-second check without an extra message or mention notification. After **/finish**, the list is sorted by distance from the pull time. Tied winners each get a trophy. Up to 60 guesses appear directly on the card. For larger games, use **All guesses** under the dashboard to page through the complete list privately.
+Command replies are private. Published dashboard changes, game results and alerts appear in the shared channel. The bot checks every 30 seconds. Brisket milestones at 150, 165, 180, 195 and 203°F trigger once when crossed after sharing starts. Only 195°F, 203°F, a custom check temperature and scheduled check reminders mention the app owner. Routine edits and stall messages are quiet. Discord notification preferences still apply.
 
-Individual command replies are visible only to the requester. Temperature milestones of 150, 165, 180, 195 and 203°F trigger once per cook when crossed after sharing begins. The monitor needs 30–40 minutes of usable history for trends. Discord shows measured trends and the host’s actual pull time only. Check the source and poll times if a device or PC disconnects. Discord messages cannot refresh while the bot is offline.
+The dashboard lists up to 60 guesses in time order, then by distance from the pull when finished. **All guesses** pages through larger fields. Use **page** for older history, longer check logs or all-time standings. The monitor needs 30–40 minutes of usable readings for trends. Gaps in the graph indicate missing readings. Discord shows no predicted finish. Keep the bot connected to receive updates.
+
+The journal is scoped to the selected server and shared channel. A cook enters history at pull time. Records include samples through the pull, prep and tasting notes, checks, guesses, ratings, user IDs and photo copies. Back up the private state folder together with the logs. Replaced photos may remain in backups or earlier Discord messages. Never commit private state or cook photos to a public repository.
 
 ## Restart and privacy
 
-- Restart the bot with the same launcher, token and selected server. It resumes an enabled session. Use /stop before closing if you want to prevent automatic resumption. A new monitor CSV needs a fresh /setup. A completed session remains closed.
+- Restart the bot with the same launcher, token and selected server. It resumes an enabled session. Use /stop before closing if you want to prevent automatic resumption. A new monitor CSV needs a fresh /setup. A finished cook remains closed to guesses.
 - The monitor writes local logs, `latest.json` and the HTML dashboard in `data/`. The Discord app reads the readings and session CSV. The bot token and SmartHQ credentials are held in memory. Your browser may retain its own login session.
 - Server, channel, message and participant IDs, guesses, clock settings and session progress are stored in `.local/`. Both runtime directories are ignored by Git. Do not share a zip of a used installation. Distribute a fresh clone. Keep credentials out of issues, screenshots, logs and commits.
 - Sharing publishes the current log’s graph and readings to everyone with channel access. Guesses are public in that channel. Stopping the bot cannot recall older messages.

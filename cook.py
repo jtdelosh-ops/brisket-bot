@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 import discord
+from journal import describe, stage, thresholds
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -58,11 +59,12 @@ def read_feed(data=DATA, now=None):
         return {}
 
 
-def new_session(feed, channel, start):
+def new_session(feed, channel, start, meat='Brisket', check_at=None):
     temp = feed['probe']
-    return dict(cook=feed['cook'], channel=channel, start=start, message=None, guesses={},
-                finished=None, milestones=[x for x in (150,165,180,195,203) if temp is not None and x <= temp],
-                baseline=temp is not None, stalled=False)
+    s = dict(cook=feed['cook'], channel=channel, start=start, message=None, guesses={},
+             finished=None, baseline=temp is not None, stalled=False, meat=meat, check_at=check_at)
+    s['milestones'] = [x for x in thresholds(s) if temp is not None and x <= temp]
+    return s
 
 
 def alerts(s, f):
@@ -70,18 +72,20 @@ def alerts(s, f):
         return []
     messages = []
     n = f['probe']
-    reached = [t for t in (150,165,180,195,203) if t <= n and t not in s['milestones']]
+    reached = [t for t in thresholds(s) if t <= n and t not in s['milestones']]
     if reached:
         s['milestones'].extend(reached)
         if s['baseline']:
             line = {150:'The smoke show is underway.',165:'The long wait begins.',180:'The home stretch.',
                     195:'Time for a tenderness check. Paging the pitmaster!',
-                    203:'Target reached. The pitmaster gets the final say.'}[max(reached)]
+                    203:'Target reached. The pitmaster gets the final say.'}.get(max(reached))
+            if s.get('meat', 'Brisket') != 'Brisket':
+                line = 'Your check temperature was reached.'
             messages.append(f'🔥 **{n:g}°F** · {line}')
     s['baseline'] = True
     if f['stall'] and not s['stalled']:
         s['stalled'] = True
-        messages.append(f'⏳ **Possible stall at {n:g}°F.** The brisket is taking its sweet time.')
+        messages.append(f'⏳ **Possible stall at {n:g}°F.** Taking its sweet time.')
     elif s['stalled'] and (f['rate'] or 0) > 5:
         s['stalled'] = False
         messages.append(f'📈 **Moving again!** The probe is climbing at {f["rate"]:g}°F/h.')
@@ -145,16 +149,28 @@ def card(s, f, *, now=None):
     now = int(time.time()) if now is None else now
     end = s['finished']
     if end:
-        e = discord.Embed(title='🏁  Brisket pulled', color=TEAL)
+        meat = s.get('meat', 'Brisket')
+        e = discord.Embed(title=f'🏁  {meat} pulled · {stage(s)}', color=TEAL, description=describe(s))
         e.add_field(name='Elapsed time', value=f'**{duration(end-s["start"])}**')
         e.add_field(name='Actual finish', value=f'<t:{end}:f>')
+        rest = s.get('rest_seconds')
+        if stage(s) == 'Resting':
+            rest = now-end
+        e.add_field(name='Rest time', value=duration(rest) if rest is not None else 'Unrecorded')
+        final = s.get('final')
+        reading = f"{final:g}°F · {s.get('final_source', 'Probe')}" if final is not None else 'Unrecorded'
+        if s.get('final_at'):
+            reading += f" <t:{s['final_at']}:T>"
+        e.add_field(name='Pull temperature', value=reading)
+        e.add_field(name='Started', value=f'<t:{s["start"]}:f>')
         add_standings(e,s)
         return e
     if f.get('cook') != s['cook']:
         return discord.Embed(title='🥩  Cook paused', color=GREY,
             description='Waiting for the original cooking log. The host can use /setup for a new cook.')
     live = f.get('probe') is not None
-    e = discord.Embed(title='🥩  Brisket watch' if live else '🥩  Waiting for a fresh probe reading',
+    label = s.get('meat', 'Brisket') if live else 'Waiting for a fresh probe reading'
+    e = discord.Embed(title=f'🥩  {label} · {stage(s)}', description=describe(s),
                       color=HOT if live else GREY)
     e.add_field(name='Started', value=f'<t:{s["start"]}:t>')
     e.add_field(name='Elapsed time', value=f'**{duration(now-s["start"])}**')
