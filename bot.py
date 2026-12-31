@@ -10,6 +10,10 @@ import discord
 from discord import app_commands as app
 from discord.ext import tasks
 
+import chart as graphs
+import journal
+import photos
+from features import register_features, RatingButton, HOST_COMMANDS
 from chart import chart
 from cook import (ROOT, TEAL, INLINE_LIMIT, ROWS_PER_FIELD, read_feed, card,
                   alerts, new_session, ranking, duration, pace)
@@ -38,7 +42,7 @@ class StandingsPages(discord.ui.View):
     """A private snapshot. Navigating it never changes the public message."""
     def __init__(self, session):
         super().__init__(timeout=600)
-        self.session = deepcopy(session)
+        self.session = journal.snapshot(session)
         self.page = 0
         self.pages = max(1, (len(session['guesses'])+ROWS_PER_FIELD-1)//ROWS_PER_FIELD)
 
@@ -71,9 +75,14 @@ async def show_standings(i,session):
 
 
 class AllGuesses(discord.ui.View):
-    def __init__(self,bot):
+    def __init__(self,bot,session=None):
         super().__init__(timeout=None)
         self.bot = bot
+        if session and len(session['guesses']) <= INLINE_LIMIT:
+            self.remove_item(self.show)
+        if session and session.get('revealed'):
+            for stars in range(1,6):
+                self.add_item(RatingButton(bot,stars))
 
     @discord.ui.button(label='All guesses',style=discord.ButtonStyle.secondary,custom_id='brisket:guesses')
     async def show(self,i,button):
@@ -113,6 +122,11 @@ class Bot(discord.Client):
             self.file = LOCAL/f'{self.application_id}-{self.chosen}.json'
             if self.file.exists():
                 self.session = json.loads(self.file.read_text(encoding='utf-8'))
+            if self.session and self.session.get('finished') and not self.session.get('series'):
+                await self.capture(self.session)
+                self.save()
+            if self.session and self.session.get('revealed') and self.session.get('channel'):
+                self.add_view(AllGuesses(self,self.session), message_id=self.session['message'])
             self.tree.copy_global_to(guild=guild)
             names = {c.name for c in self.tree.get_commands(guild=guild)}
             previous = await self.tree.fetch_commands(guild=guild)
@@ -141,7 +155,7 @@ class Bot(discord.Client):
         error = None
         if not self.chosen or i.guild_id != self.chosen:
             error = 'This server is not configured.'
-        elif name in ('setup','finish','stop') and i.user.id != self.host:
+        elif name in HOST_COMMANDS and i.user.id != self.host:
             error = 'Only the app owner can manage this cook.'
         elif name not in ('setup','stop','help') and (
                 not self.session or i.channel_id != self.session['channel']):
@@ -161,6 +175,25 @@ class Bot(discord.Client):
         f = read_feed()
         return f if self.session and f.get('cook')==self.session['cook'] else {}
 
+    @property
+    def media(self):
+        return self.file.parent / 'photos' / self.file.stem
+
+    async def capture(self, session):
+        if session.get('series') or not session.get('finished'):
+            return
+        try:
+            session['series'] = await asyncio.to_thread(
+                graphs.samples, session['cook'], end=session['finished'])
+        except (OSError, ValueError):
+            return
+        # Legacy sessions have a pull timestamp but no saved pull reading.
+        if 'final' not in session:
+            for t, probe, _ in reversed(session['series']):
+                if probe is not None and session['finished'] - t <= 180:
+                    session.update(final=probe, final_source='Last live poll', final_at=t)
+                    break
+
     async def history_image(self, session, feed):
         # Limit the plot to this message's sample or the host's actual pull time.
         end = session['finished']
@@ -172,7 +205,10 @@ class Bot(discord.Client):
         key = (session['cook'], cutoff)
         if self.graph_key != key:
             try:
-                graph = await asyncio.to_thread(chart, session['cook'], end=cutoff)
+                if end and session.get('series'):
+                    graph = await asyncio.to_thread(graphs.draw, session['series'])
+                else:
+                    graph = await asyncio.to_thread(chart, session['cook'], end=cutoff)
             except (OSError, ValueError):
                 return None
             self.graph_png = graph.getvalue()
@@ -189,22 +225,32 @@ class Bot(discord.Client):
             embed.set_image(url='attachment://brisket.png')
         elif session['finished'] or feed.get('cook') == session['cook']:
             embed.add_field(name='Temperature history',value='No usable measurements to plot yet.',inline=False)
-        view = AllGuesses(self) if len(session['guesses'])>INLINE_LIMIT else None
+        interactive = len(session['guesses'])>INLINE_LIMIT or session.get('revealed')
+        view = AllGuesses(self,session) if interactive else None
 
         def attachment():
             return discord.File(BytesIO(png), filename='brisket.png',
                                 description='Probe and smoker cavity temperatures over time in °F. Gaps indicate unavailable readings.')
 
+        def payload(edit):
+            images = photos.gallery(self.media, session) if session.get('revealed') else []
+            files = ([attachment()] if png else []) + [file for _,file in images]
+            options = {'embeds':[embed]+[item for item,_ in images]} if images else {'embed':embed}
+            if edit:
+                options['attachments'] = files
+            elif files:
+                options.update({'file':files[0]} if len(files)==1 else {'files':files})
+            return options
+
         if session['message']:
             try:
                 await channel.get_partial_message(session['message']).edit(
-                    embed=embed, attachments=[attachment()] if png else [], view=view, allowed_mentions=QUIET)
+                    **payload(True), view=view, allowed_mentions=QUIET)
             except discord.NotFound:
                 session['message'] = None
         if not session['message']:
             # An edit can consume its file stream even if the message vanished.
-            files = {'file':attachment()} if png else {}
-            msg = await channel.send(embed=embed,allowed_mentions=QUIET,view=view,**files)
+            msg = await channel.send(allowed_mentions=QUIET,view=view,**payload(False))
             session['message'] = msg.id
         self.last_card = snapshot
 
@@ -222,19 +268,43 @@ class Bot(discord.Client):
                     report('Channel unavailable. Check access and use /setup again.')
                     return
                 f = self.feed()
+                pending = dict(s, milestones=list(s['milestones']))
+                lines = alerts(pending,f)
+                new = set(pending['milestones']) - set(s['milestones'])
+                important = ({195,203} if s.get('meat','Brisket')=='Brisket' else {s.get('check_at')})
+                ping = bool(new & important) and s['baseline']
+                if not s['finished'] and s.get('due') and s['due'] <= time.time():
+                    lines.append('⏲️ Time to check tenderness again. Use **/check**.')
+                    pending['due'] = None
+                    ping = True
+                if lines:
+                    mentions = QUIET
+                    if ping:
+                        mentions = discord.AllowedMentions(everyone=False, roles=False, replied_user=False,
+                                                           users=[discord.Object(id=self.host)])
+                        lines[0] = f'<@{self.host}> ' + lines[0]
+                    await channel.send('\n'.join(lines),allowed_mentions=mentions)
+                if pending != s:
+                    s.update(pending)
+                    self.save()
                 if card(s,f).to_dict() != self.last_card:
                     await self.post(channel,s,f)
                     self.save()
                     report('Dashboard updated.' if not s['finished'] else 'Cook finished.')
-                pending = deepcopy(s)
-                lines = alerts(pending,f)
-                if lines:
-                    await channel.send('\n'.join(lines),allowed_mentions=QUIET)
-                if pending != s:
-                    self.session = pending
-                    self.save()
         except Exception as exc:
             report('Dashboard update failed: '+type(exc).__name__+'. Retrying.')
+
+    async def finish_now(self, channel, final_f=None):
+        # Caller holds the lock. Commit the pull before any network operations.
+        s = self.session
+        journal.finish_record(s, int(time.time()), self.feed(), final_f)
+        self.save()
+        await self.capture(s)
+        self.save()
+        await self.post(channel,s,{})
+        self.save()
+        await channel.send('🏁 Pulled! Rest timer started. '+journal.champion(s), allowed_mentions=QUIET)
+        report('Cook finished. Standings locked.')
 
     async def close(self):
         if self.update_board.is_running():
@@ -244,40 +314,70 @@ class Bot(discord.Client):
 
 def register(bot):
     tree = bot.tree
+    register_features(bot)
 
     @tree.command(name='setup',description='Host • Start sharing this cook here. Publishes a dashboard and automatic alerts.')
-    @app.describe(started='Cook start on the smoker PC, 24-hour HH:MM, e.g. 05:00. Most recent occurrence.')
-    async def setup(i:discord.Interaction, started:str):
+    @app.describe(started='Cook start on the smoker PC in HH:MM. Omit to resume a paused, finished cook here.')
+    @app.choices(meat=[app.Choice(name=m, value=m) for m in journal.MEATS])
+    @app.describe(check_at='Optional reminder in °F for non-brisket cooks. Brisket has built-in milestones.')
+    async def setup(i:discord.Interaction, started:str=None, meat:str=None, check_at:app.Range[int,1,500]=None):
         if not isinstance(i.channel, discord.TextChannel) or i.channel.is_news():
             return await i.response.send_message('Use a regular server text channel.',ephemeral=True)
         if not i.app_permissions.is_superset(PERMS):
             return await i.response.send_message('Allow View Channel, Send Messages, Embed Links and Attach Files.',ephemeral=True)
         try:
-            start = start_epoch(started,time.time())
+            start = start_epoch(started,time.time()) if started else None
         except ValueError:
             return await i.response.send_message('Use 24-hour time, for example 05:00.',ephemeral=True)
         await i.response.defer(ephemeral=True)
         async with bot.lock:
             f = read_feed()
+            old = bot.session
+            if (old and old['finished'] and not old['channel'] and
+                    (start is None or old['cook']==f.get('cook'))):
+                if old.get('paused_channel') != i.channel_id:
+                    return await i.followup.send('Resume this recap in its original channel.',ephemeral=True)
+                s = dict(old,channel=i.channel_id)
+                await bot.post(i.channel,s,{})
+                bot.session = s
+                bot.save()
+                return await i.followup.send('Recap resumed. Guesses stay locked. Use /reveal to share photos.',ephemeral=True)
+            if start is None:
+                return await i.followup.send('Enter the cook start in 24-hour time, for example 05:00.',ephemeral=True)
             if not f.get('online'):
                 return await i.followup.send('Start the monitor and wait for a current poll before sharing.',ephemeral=True)
-            old = bot.session
             if old and old['channel'] and old['channel'] != i.channel_id:
                 return await i.followup.send('Run /stop before moving to another channel.',ephemeral=True)
+            if old and any(r['cook']==f['cook'] for r in old.get('archive',[])):
+                return await i.followup.send('Already archived. Use a new log.',ephemeral=True)
             if old and old['cook']==f['cook']:
+                if (meat and meat!=old.get('meat','Brisket')) or (check_at and check_at!=old.get('check_at')):
+                    return await i.followup.send('Meat and check temperature are set on first setup.',ephemeral=True)
                 if old['finished']:
                     return await i.followup.send('That cook is complete. Start a new monitor log for a new cook.',ephemeral=True)
                 s = deepcopy(old)
                 if not s['channel']:
                     s['message'] = None
                     if s.get('paused_channel') != i.channel_id:
+                        for key in ('checks','due','details'):
+                            s.pop(key,None)
                         s['guesses'] = {}
                 s.update(channel=i.channel_id,start=start)
             else:
-                s = new_session(f,i.channel_id,start)
+                if check_at and (meat or 'Brisket') == 'Brisket':
+                    return await i.followup.send('Brisket already uses 195°F and 203°F alerts.',ephemeral=True)
+                if old:
+                    await bot.capture(old)
+                s = new_session(f,i.channel_id,start, meat or 'Brisket', check_at)
+                s['archive'] = journal.rollover(old)
             await bot.post(i.channel,s,f)
             bot.session = s
             bot.save()
+            if old and old['finished'] and old.get('channel') and old.get('message'):
+                try:
+                    await i.channel.get_partial_message(old['message']).edit(view=None)
+                except discord.HTTPException:
+                    pass
             report('Dashboard published. Automatic alerts enabled.')
         await i.followup.send(f'Sharing here. Cook started <t:{start}:f>. Use /stop to pause or /finish to score guesses.',ephemeral=True)
 
@@ -288,10 +388,16 @@ def register(bot):
             s = bot.session
             if s and s['channel']:
                 ch = bot.get_channel(s['channel'])
+                s['due'] = None
                 s['paused_channel'] = s['channel']
                 s['channel'] = None
                 bot.save()
                 report('Sharing paused.')
+                if ch and s['message'] and s['finished']:
+                    try:
+                        await ch.get_partial_message(s['message']).edit(view=None)
+                    except discord.HTTPException:
+                        pass
                 if ch and s['message'] and not s['finished']:
                     try:
                         await ch.get_partial_message(s['message']).edit(content='🥩 Sharing paused.',embed=None,attachments=[],view=None)
@@ -299,9 +405,10 @@ def register(bot):
                         pass
         await i.followup.send('Sharing stopped. Past posts may still be visible.',ephemeral=True)
 
-    @tree.command(name='finish',description='Host • Mark the brisket pulled right now, end the cook and announce the winners.')
+    @tree.command(name='finish',description='Host • Mark the meat pulled right now, end the cook and announce the winners.')
     @app.describe(confirm='Choose True to finalize the cook and lock the standings.')
-    async def finish(i:discord.Interaction, confirm:bool):
+    @app.describe(final_f='Optional actual pull temperature in °F if a fresh reading is unavailable.')
+    async def finish(i:discord.Interaction, confirm:bool, final_f:app.Range[int,1,500]=None):
         if not confirm:
             return await i.response.send_message('Cook still running.',ephemeral=True)
         await i.response.defer(ephemeral=True)
@@ -309,11 +416,8 @@ def register(bot):
             s = bot.session
             if not s or s['channel']!=i.channel_id or s['finished']:
                 return await i.followup.send('No active cook to finish.',ephemeral=True)
-            s['finished'] = int(time.time())
-            bot.save()
-            await i.channel.send(embed=card(s,{}),allowed_mentions=QUIET)
-            report('Cook finished. Standings locked.')
-        await i.followup.send('The brisket has landed. Results posted!',ephemeral=True)
+            await bot.finish_now(i.channel, final_f)
+        await i.followup.send('Rest started. Use /reveal to stop the timer and share photos.',ephemeral=True)
 
     @tree.command(name='brisket',description='See probe, cavity, trend and source freshness.')
     async def brisket(i:discord.Interaction):
@@ -325,12 +429,15 @@ def register(bot):
         s = bot.session
         await i.response.defer(ephemeral=True)
         try:
-            image = await asyncio.to_thread(chart,s['cook'],end=s['finished'])
+            if s.get('series'):
+                image = await asyncio.to_thread(graphs.draw, s['series'])
+            else:
+                image = await asyncio.to_thread(chart,s['cook'],end=s['finished'])
         except (OSError, ValueError):
             return await i.followup.send('No usable history yet.',ephemeral=True)
         await i.followup.send(file=discord.File(image,filename='brisket.png'),ephemeral=True)
 
-    @tree.command(name='howlong',description='See how long the brisket has been on the smoker.')
+    @tree.command(name='howlong',description='See how long the meat has been on the smoker.')
     async def howlong(i:discord.Interaction):
         s = bot.session
         elapsed = duration((s['finished'] or time.time())-s['start'])
@@ -346,7 +453,7 @@ def register(bot):
             text = 'No stall detected · '+text
         await i.response.send_message(text,ephemeral=True)
 
-    @tree.command(name='guess',description='Predict when the brisket comes off. One guess per person, locked on submission.')
+    @tree.command(name='guess',description='Predict when the meat comes off. One guess per person, locked on submission.')
     @app.describe(minutes='Minutes until the pull. Your name and guessed time will appear on the shared dashboard.')
     async def guess(i:discord.Interaction, minutes:app.Range[int,1,1440]):
         await i.response.defer(ephemeral=True)
@@ -372,5 +479,9 @@ def register(bot):
         await i.response.send_message('**Brisket Bot**\n/brisket · readings\n/graph · temperature history\n'
             '/howlong · cook clock\n/stall · trend\n'
             '/guess · minutes until the pull, one locked guess per person, shown on the dashboard\n/leaderboard · private copy of the standings\n'
-            'The host uses /setup to share, /finish to score, and /stop to pause. '
-            'Guesses and Discord user IDs are saved locally for scoring. No smoker controls.',ephemeral=True)
+            '/history · past cooks and recaps  /compare · overlay probe graphs\n'
+            '/alltime · wins and badges  /badges · your achievements\n'
+            'Host · /setup to share, /details for prep, /check for reminders, /finish to rest, '
+            '/reveal to show photos and open star ratings, /stop to pause.\n'
+            'Check alerts mention the host. Photos, notes, IDs, guesses and votes are stored locally. '
+            'Ratings show an aggregate. No smoker controls.',ephemeral=True)
