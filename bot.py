@@ -1,0 +1,376 @@
+"""Discord Gateway client. Only the bot's application owner can start or stop sharing."""
+import asyncio
+import json
+import time
+from datetime import datetime, timedelta
+from copy import deepcopy
+from io import BytesIO
+
+import discord
+from discord import app_commands as app
+from discord.ext import tasks
+
+from chart import chart
+from cook import (ROOT, TEAL, INLINE_LIMIT, ROWS_PER_FIELD, read_feed, card,
+                  alerts, new_session, ranking, duration, pace)
+
+LOCAL = ROOT / '.local'
+PERMS = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, attach_files=True)
+QUIET = discord.AllowedMentions.none()
+
+
+def report(msg):
+    print(msg,flush=True)
+    LOCAL.mkdir(parents=True,exist_ok=True)
+    (LOCAL/'status.txt').write_text(msg,encoding='utf-8')
+
+
+def start_epoch(clock, now):
+    today = datetime.fromtimestamp(now)
+    hm = datetime.strptime(clock.strip(),'%H:%M')
+    d = today.replace(hour=hm.hour,minute=hm.minute,second=0,microsecond=0)
+    if d > today:
+        d -= timedelta(days=1)
+    return int(d.timestamp())
+
+
+class StandingsPages(discord.ui.View):
+    """A private snapshot. Navigating it never changes the public message."""
+    def __init__(self, session):
+        super().__init__(timeout=600)
+        self.session = deepcopy(session)
+        self.page = 0
+        self.pages = max(1, (len(session['guesses'])+ROWS_PER_FIELD-1)//ROWS_PER_FIELD)
+
+    def embed(self):
+        self.back.disabled = self.page == 0
+        self.forward.disabled = self.page == self.pages-1
+        title = 'Final standings' if self.session['finished'] else 'Pull time leaderboard'
+        e = discord.Embed(title=title,description=ranking(self.session,self.page),color=TEAL)
+        if self.pages > 1:
+            e.set_footer(text=f'Page {self.page+1} of {self.pages}')
+        return e
+
+    async def move(self,i,step):
+        self.page = max(0,min(self.pages-1,self.page+step))
+        await i.response.edit_message(embed=self.embed(),view=self,allowed_mentions=QUIET)
+
+    @discord.ui.button(label='Previous',style=discord.ButtonStyle.secondary)
+    async def back(self,i,button):
+        await self.move(i,-1)
+
+    @discord.ui.button(label='Next',style=discord.ButtonStyle.secondary)
+    async def forward(self,i,button):
+        await self.move(i,1)
+
+
+async def show_standings(i,session):
+    pages = StandingsPages(session)
+    options = {'view':pages} if pages.pages>1 else {}
+    await i.response.send_message(embed=pages.embed(),ephemeral=True,allowed_mentions=QUIET,**options)
+
+
+class AllGuesses(discord.ui.View):
+    def __init__(self,bot):
+        super().__init__(timeout=None)
+        self.bot = bot
+
+    @discord.ui.button(label='All guesses',style=discord.ButtonStyle.secondary,custom_id='brisket:guesses')
+    async def show(self,i,button):
+        s = self.bot.session
+        if (not s or i.guild_id!=self.bot.chosen or i.channel_id!=s['channel']
+                or i.message.id!=s['message']):
+            return await i.response.send_message('This dashboard is no longer active.',ephemeral=True)
+        await show_standings(i,s)
+
+
+class Bot(discord.Client):
+    def __init__(self, select_server):
+        super().__init__(intents=discord.Intents(guilds=True),allowed_mentions=QUIET,
+                         max_messages=None, chunk_guilds_at_startup=False)
+        self.tree = app.CommandTree(self)
+        self.tree.interaction_check = self.gate
+        self.tree.on_error = self.on_command_error
+        self.select_server = select_server
+        self.chosen = self.host = self.session = self.file = None
+        self.lock = asyncio.Lock()
+        self.booting = False
+        self.last_card = None
+        self.graph_key = self.graph_png = None
+
+    async def on_ready(self):
+        if self.booting:
+            return
+        self.booting = True
+        try:
+            self.host = (await self.application_info()).owner.id
+            guild = await self.select_server(self)
+            if guild is None:
+                report('Server selection canceled.')
+                await self.close()
+                return
+            self.chosen = guild.id
+            self.file = LOCAL/f'{self.application_id}-{self.chosen}.json'
+            if self.file.exists():
+                self.session = json.loads(self.file.read_text(encoding='utf-8'))
+            self.tree.copy_global_to(guild=guild)
+            names = {c.name for c in self.tree.get_commands(guild=guild)}
+            previous = await self.tree.fetch_commands(guild=guild)
+            # Let sync retire our former /eta command without removing unrelated commands.
+            def managed(c):
+                retired = c.name == 'eta' and c.description == 'Estimate time to target from the current trend.'
+                return c.type == discord.AppCommandType.chat_input and (c.name in names or retired)
+            if not all(managed(c) for c in previous):
+                report('Existing unrelated commands found. Please use a dedicated Brisket Bot application.')
+                await self.close()
+                return
+            synced = await self.tree.sync(guild=guild)
+            report(f'Connected. {len(synced)} commands registered. Type /setup in your Discord text channel.')
+            self.update_board.start()
+        except Exception as exc:
+            report('Server setup failed: '+type(exc).__name__+'. Check that the app is installed on this server.')
+            await self.close()
+
+    def save(self):
+        tmp = self.file.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self.session),encoding='utf-8')
+        tmp.replace(self.file)
+
+    async def gate(self,i):
+        name = i.data.get('name')
+        error = None
+        if not self.chosen or i.guild_id != self.chosen:
+            error = 'This server is not configured.'
+        elif name in ('setup','finish','stop') and i.user.id != self.host:
+            error = 'Only the app owner can manage this cook.'
+        elif name not in ('setup','stop','help') and (
+                not self.session or i.channel_id != self.session['channel']):
+            error = 'Use the host’s designated brisket channel. The host can run /setup there.'
+        if error:
+            await i.response.send_message(error,ephemeral=True)
+            return False
+        return True
+
+    async def on_command_error(self,i,exc):
+        kind = type(getattr(exc,'original',exc)).__name__
+        report('Command failed: '+kind)
+        reply = i.followup.send if i.response.is_done() else i.response.send_message
+        await reply('Could not complete that command. Check channel permissions and the local monitor.',ephemeral=True)
+
+    def feed(self):
+        f = read_feed()
+        return f if self.session and f.get('cook')==self.session['cook'] else {}
+
+    async def history_image(self, session, feed):
+        # Limit the plot to this message's sample or the host's actual pull time.
+        end = session['finished']
+        if not end and feed.get('cook') != session['cook']:
+            return None
+        cutoff = end or feed.get('at')
+        if not cutoff:
+            return None
+        key = (session['cook'], cutoff)
+        if self.graph_key != key:
+            try:
+                graph = await asyncio.to_thread(chart, session['cook'], end=cutoff)
+            except (OSError, ValueError):
+                return None
+            self.graph_png = graph.getvalue()
+            self.graph_key = key
+        return self.graph_png
+
+    async def post(self,channel,session,feed):
+        embed = card(session,feed)
+        # Compare only the text on the next tick. Attachment metadata would
+        # otherwise force an edit every 30 seconds, even after the cook ends.
+        snapshot = deepcopy(embed.to_dict())
+        png = await self.history_image(session,feed)
+        if png:
+            embed.set_image(url='attachment://brisket.png')
+        elif session['finished'] or feed.get('cook') == session['cook']:
+            embed.add_field(name='Temperature history',value='No usable measurements to plot yet.',inline=False)
+        view = AllGuesses(self) if len(session['guesses'])>INLINE_LIMIT else None
+
+        def attachment():
+            return discord.File(BytesIO(png), filename='brisket.png',
+                                description='Probe and smoker cavity temperatures over time in °F. Gaps indicate unavailable readings.')
+
+        if session['message']:
+            try:
+                await channel.get_partial_message(session['message']).edit(
+                    embed=embed, attachments=[attachment()] if png else [], view=view, allowed_mentions=QUIET)
+            except discord.NotFound:
+                session['message'] = None
+        if not session['message']:
+            # An edit can consume its file stream even if the message vanished.
+            files = {'file':attachment()} if png else {}
+            msg = await channel.send(embed=embed,allowed_mentions=QUIET,view=view,**files)
+            session['message'] = msg.id
+        self.last_card = snapshot
+
+    @tasks.loop(seconds=30)
+    async def update_board(self):
+        if not self.is_ready() or not self.session or not self.session['channel']:
+            return
+        try:
+            async with self.lock:
+                s = self.session
+                if not s or not s['channel']:
+                    return
+                channel = self.get_channel(s['channel'])
+                if not channel or channel.guild.id != self.chosen:
+                    report('Channel unavailable. Check access and use /setup again.')
+                    return
+                f = self.feed()
+                if card(s,f).to_dict() != self.last_card:
+                    await self.post(channel,s,f)
+                    self.save()
+                    report('Dashboard updated.' if not s['finished'] else 'Cook finished.')
+                pending = deepcopy(s)
+                lines = alerts(pending,f)
+                if lines:
+                    await channel.send('\n'.join(lines),allowed_mentions=QUIET)
+                if pending != s:
+                    self.session = pending
+                    self.save()
+        except Exception as exc:
+            report('Dashboard update failed: '+type(exc).__name__+'. Retrying.')
+
+    async def close(self):
+        if self.update_board.is_running():
+            self.update_board.cancel()
+        await super().close()
+
+
+def register(bot):
+    tree = bot.tree
+
+    @tree.command(name='setup',description='Host • Start sharing this cook here. Publishes a dashboard and automatic alerts.')
+    @app.describe(started='Cook start on the smoker PC, 24-hour HH:MM, e.g. 05:00. Most recent occurrence.')
+    async def setup(i:discord.Interaction, started:str):
+        if not isinstance(i.channel, discord.TextChannel) or i.channel.is_news():
+            return await i.response.send_message('Use a regular server text channel.',ephemeral=True)
+        if not i.app_permissions.is_superset(PERMS):
+            return await i.response.send_message('Allow View Channel, Send Messages, Embed Links and Attach Files.',ephemeral=True)
+        try:
+            start = start_epoch(started,time.time())
+        except ValueError:
+            return await i.response.send_message('Use 24-hour time, for example 05:00.',ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with bot.lock:
+            f = read_feed()
+            if not f.get('online'):
+                return await i.followup.send('Start the monitor and wait for a current poll before sharing.',ephemeral=True)
+            old = bot.session
+            if old and old['channel'] and old['channel'] != i.channel_id:
+                return await i.followup.send('Run /stop before moving to another channel.',ephemeral=True)
+            if old and old['cook']==f['cook']:
+                if old['finished']:
+                    return await i.followup.send('That cook is complete. Start a new monitor log for a new cook.',ephemeral=True)
+                s = deepcopy(old)
+                if not s['channel']:
+                    s['message'] = None
+                    if s.get('paused_channel') != i.channel_id:
+                        s['guesses'] = {}
+                s.update(channel=i.channel_id,start=start)
+            else:
+                s = new_session(f,i.channel_id,start)
+            await bot.post(i.channel,s,f)
+            bot.session = s
+            bot.save()
+            report('Dashboard published. Automatic alerts enabled.')
+        await i.followup.send(f'Sharing here. Cook started <t:{start}:f>. Use /stop to pause or /finish to score guesses.',ephemeral=True)
+
+    @tree.command(name='stop',description='Host • Stop sharing in Discord and leave the local smoker monitor alone.')
+    async def stop(i:discord.Interaction):
+        await i.response.defer(ephemeral=True)
+        async with bot.lock:
+            s = bot.session
+            if s and s['channel']:
+                ch = bot.get_channel(s['channel'])
+                s['paused_channel'] = s['channel']
+                s['channel'] = None
+                bot.save()
+                report('Sharing paused.')
+                if ch and s['message'] and not s['finished']:
+                    try:
+                        await ch.get_partial_message(s['message']).edit(content='🥩 Sharing paused.',embed=None,attachments=[],view=None)
+                    except discord.HTTPException:
+                        pass
+        await i.followup.send('Sharing stopped. Past posts may still be visible.',ephemeral=True)
+
+    @tree.command(name='finish',description='Host • Mark the brisket pulled right now, end the cook and announce the winners.')
+    @app.describe(confirm='Choose True to finalize the cook and lock the standings.')
+    async def finish(i:discord.Interaction, confirm:bool):
+        if not confirm:
+            return await i.response.send_message('Cook still running.',ephemeral=True)
+        await i.response.defer(ephemeral=True)
+        async with bot.lock:
+            s = bot.session
+            if not s or s['channel']!=i.channel_id or s['finished']:
+                return await i.followup.send('No active cook to finish.',ephemeral=True)
+            s['finished'] = int(time.time())
+            bot.save()
+            await i.channel.send(embed=card(s,{}),allowed_mentions=QUIET)
+            report('Cook finished. Standings locked.')
+        await i.followup.send('The brisket has landed. Results posted!',ephemeral=True)
+
+    @tree.command(name='brisket',description='See probe, cavity, trend and source freshness.')
+    async def brisket(i:discord.Interaction):
+        await i.response.send_message(embed=card(bot.session,bot.feed()),ephemeral=True)
+
+    @tree.command(name='graph',description='Plot measured temperatures from this cook. Missing readings leave gaps.')
+    @app.checks.cooldown(1,10)
+    async def graph(i:discord.Interaction):
+        s = bot.session
+        await i.response.defer(ephemeral=True)
+        try:
+            image = await asyncio.to_thread(chart,s['cook'],end=s['finished'])
+        except (OSError, ValueError):
+            return await i.followup.send('No usable history yet.',ephemeral=True)
+        await i.followup.send(file=discord.File(image,filename='brisket.png'),ephemeral=True)
+
+    @tree.command(name='howlong',description='See how long the brisket has been on the smoker.')
+    async def howlong(i:discord.Interaction):
+        s = bot.session
+        elapsed = duration((s['finished'] or time.time())-s['start'])
+        await i.response.send_message(f'**{elapsed}** on the smoker.',ephemeral=True)
+
+    @tree.command(name='stall',description='Check the most recent 30–40 minute trend for a possible stall.')
+    async def stall(i:discord.Interaction):
+        f = bot.feed()
+        text = pace(f)
+        if bot.session['finished']:
+            text = 'This cook is finished.'
+        elif f.get('rate') is not None and not f['stall']:
+            text = 'No stall detected · '+text
+        await i.response.send_message(text,ephemeral=True)
+
+    @tree.command(name='guess',description='Predict when the brisket comes off. One guess per person, locked on submission.')
+    @app.describe(minutes='Minutes until the pull. Your name and guessed time will appear on the shared dashboard.')
+    async def guess(i:discord.Interaction, minutes:app.Range[int,1,1440]):
+        await i.response.defer(ephemeral=True)
+        async with bot.lock:
+            s,uid = bot.session,str(i.user.id)
+            if not s or s['channel'] != i.channel_id or s['finished'] or not bot.feed():
+                text = 'This cook is closed or paused.'
+            elif uid in s['guesses']:
+                text = f'Your guess is already locked for <t:{s["guesses"][uid]}:t>.'
+            else:
+                stamp = int(time.time())+minutes*60
+                s['guesses'][uid] = stamp
+                bot.save()
+                text = f'Locked in for <t:{stamp}:T>. Your guess will appear on the next dashboard update.'
+        await i.followup.send(text,ephemeral=True)
+
+    @tree.command(name='leaderboard',description='See all pull time guesses or final standings privately.')
+    async def leaderboard(i:discord.Interaction):
+        await show_standings(i,bot.session)
+
+    @tree.command(name='help',description='Learn the brisket commands and guessing game.')
+    async def help_command(i:discord.Interaction):
+        await i.response.send_message('**Brisket Bot**\n/brisket · readings\n/graph · temperature history\n'
+            '/howlong · cook clock\n/stall · trend\n'
+            '/guess · minutes until the pull, one locked guess per person, shown on the dashboard\n/leaderboard · private copy of the standings\n'
+            'The host uses /setup to share, /finish to score, and /stop to pause. '
+            'Guesses and Discord user IDs are saved locally for scoring. No smoker controls.',ephemeral=True)
