@@ -39,6 +39,19 @@ Before sharing, **Mark pulled** freezes elapsed time and starts a rest timer loc
 5. If needed, use **Open Discord invite**, select your server and approve installation. Choose the server in the local picker and register commands there. This updates that app’s server commands. Use a dedicated application.
 6. In a regular text channel your friends can see, type **/setup** and enter the actual cook start in 24-hour time on the smoker PC, for example **05:00**. Use the most recent occurrence in the past 24 hours. Only the app owner can manage the cook. This publishes the dashboard plus automatic milestone and stall messages in that channel.
 
+## Remember your Discord bot token on Windows
+
+1. Run **RUN-BRISKET-BOT.cmd**. Paste the Discord bot token into the masked field. Leave **Remember token** unchecked for a one-time login.
+2. To save it for this installation, select **Remember token in Windows Credential Manager**, then **Connect with entered token**. After Discord accepts the token, the server picker confirms whether Windows saved it. Check the notice before selecting a server. Canceling server selection does not undo a save.
+3. Next time, click **Connect with saved token** and select the server. The launcher reads the saved value only when you click that button. It never fills the text box with it.
+4. To replace a saved token, enter a new one and check **Remember token** again. A rejected login leaves the old entry unchanged. To remove it, click **Forget token** and confirm. This removes the Windows copy only. If a token was exposed, reset it in the Discord Developer Portal.
+
+The saved credential is local to this Windows user and computer. Other programs running as that user can access it. Save only on a trusted Windows account. Each installation uses its folder path as part of the Windows generic credential name, beginning with **BrisketBot:Discord:**. Before moving or removing the folder, forget its token or remove that entry in Windows Credential Manager. An unchecked login leaves any previous entry in place. Keep your own secure backup.
+
+If storage support is unavailable, the launcher still accepts a token for the current session. No fallback file is written. SmartHQ sign-in is unchanged.
+
+If upgrading an existing checkout, run **SETUP.cmd** once to install Windows credential support.
+
 ## From first smoke to the reveal
 
 After updating, restart **RUN-BRISKET-BOT.cmd** and register the commands on the same server. Existing cooks keep their guesses and recorded pull time. For a previously finished cook, use **/details** and **/reveal** before starting another log. Enter the actual rest in minutes if known. Missing rest times stay unrecorded.
@@ -83,7 +96,7 @@ The journal is scoped to the selected server and shared channel. A cook enters h
 ## Restart and privacy
 
 - Restart the bot with the same launcher, token and selected server. It resumes an enabled session. Use /stop before closing if you want to prevent automatic resumption. A new monitor CSV needs a fresh /setup. A finished cook remains closed to guesses.
-- The monitor writes local logs, `latest.json` and the HTML dashboard in `data/`. The Discord app reads the readings and session CSV. The bot token and SmartHQ credentials are held in memory. Your browser may retain its own login session.
+- The monitor writes local logs, `latest.json` and the HTML dashboard in `data/`. The Discord app reads the readings and session CSV. Only the Discord token can be saved, with your consent, in Windows Credential Manager. SmartHQ credentials stay in memory. Your browser may retain its own login session.
 - Server, channel, message and participant IDs, guesses, clock settings and session progress are stored in `.local/`. Both runtime directories are ignored by Git. Do not share a zip of a used installation. Distribute a fresh clone. Keep credentials out of issues, screenshots, logs and commits.
 - Sharing publishes the current log’s graph and readings to everyone with channel access. Guesses are public in that channel. Stopping the bot cannot recall older messages.
 - If commands are missing, confirm the chosen server, the install scopes and members’ Use Application Commands permission. Check channel overrides for all four bot permissions. If login fails, use the bot token, not a client secret. Regenerate it if exposed.
