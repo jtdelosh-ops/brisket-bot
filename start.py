@@ -7,6 +7,7 @@ from tkinter import messagebox, ttk
 import webbrowser
 import discord
 import token_store
+from tray import Tray
 from bot import Bot, LOCAL, PERMS, register, report
 
 
@@ -127,9 +128,14 @@ async def pick(client, notice=None):
 
 
 def connect(value, remember):
+    previous_server = None
     # Bot.on_ready calls the picker only after Discord authentication succeeds.
     async def authenticated_picker(client):
         nonlocal remember
+        if previous_server is not None:
+            guild = client.get_guild(previous_server)
+            if guild and not guild.unavailable:
+                return guild
         notice = None
         if remember:
             remember = False
@@ -140,10 +146,22 @@ def connect(value, remember):
                 notice = 'Signed in, but Windows could not save this token. Keep your own copy.'
         return await pick(client, notice)
 
-    b = Bot(authenticated_picker)
-    register(b)
     try:
-        b.run(value,log_handler=None)
+        while True:
+            b = Bot(authenticated_picker)
+            register(b)
+            tray = Tray(b, LOCAL, lambda: token_store.save(value)) if os.name == 'nt' else None
+            b.tray = tray
+            try:
+                b.run(value,log_handler=None)
+            finally:
+                if tray:
+                    tray.stop()
+            if isinstance(b.setup_error,str):
+                messagebox.showerror('Brisket Bot', b.setup_error)
+            if b.restart_requested is not True:
+                return
+            previous_server = b.chosen
     finally:
         value = None
 
@@ -157,7 +175,7 @@ def main():
         try:
             msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         except OSError:
-            print('Brisket Bot is already open.')
+            messagebox.showinfo('Brisket Bot','The bot is already open. Check the notification area or the sign-in window.')
             return
     rejected = False
     while True:
@@ -175,6 +193,7 @@ def main():
             return
         except Exception as e:
             report('Discord connection failed: '+type(e).__name__+'. Check network access and restart.')
+            messagebox.showerror('Brisket Bot','Connection failed. Check network access and start the bot again.')
             return
         finally:
             choice = None
