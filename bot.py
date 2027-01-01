@@ -106,9 +106,51 @@ class Bot(discord.Client):
         self.booting = False
         self.last_card = None
         self.graph_key = self.graph_png = None
+        self.exiting = self.restart_requested = False
+        self.tray = None
+        self.setup_error = None
+        self.gateway_task = None
+
+    async def connect(self, *, reconnect=True):
+        # Discord's reconnect backoff can outlive the websocket. Make that wait
+        # interruptible when the local user requests shutdown while offline.
+        self.gateway_task = asyncio.create_task(super().connect(reconnect=reconnect))
+        try:
+            await self.gateway_task
+        except asyncio.CancelledError:
+            if not self.exiting:
+                raise
+        finally:
+            self.gateway_task = None
+
+    def status(self, text):
+        if self.tray is not None:
+            self.tray.update(text)
+
+    async def on_disconnect(self):
+        if not self.exiting:
+            self.status('Disconnected · reconnecting')
+
+    async def on_resumed(self):
+        self.status('Connected')
+
+    async def request_exit(self, restart=False):
+        if self.exiting:
+            return
+        self.exiting = True
+        self.restart_requested = restart
+        self.status('Restarting' if restart else 'Shutting down')
+        # Let any in-flight cook write finish before canceling the poll loop.
+        async with self.lock:
+            await self.close()
+            if self.gateway_task and not self.gateway_task.done():
+                self.gateway_task.cancel()
+        report('Restarting bot.' if restart else 'Bot shut down.')
 
     async def on_ready(self):
         if self.booting:
+            if not self.exiting:
+                self.status('Connected')
             return
         self.booting = True
         try:
@@ -135,14 +177,23 @@ class Bot(discord.Client):
                 retired = c.name == 'eta' and c.description == 'Estimate time to target from the current trend.'
                 return c.type == discord.AppCommandType.chat_input and (c.name in names or retired)
             if not all(managed(c) for c in previous):
-                report('Existing unrelated commands found. Please use a dedicated Brisket Bot application.')
+                self.setup_error = 'Existing unrelated commands found. Please use a dedicated Brisket Bot application.'
+                report(self.setup_error)
                 await self.close()
                 return
             synced = await self.tree.sync(guild=guild)
+            if self.tray is not None:
+                self.tray.start()
+                if not await asyncio.to_thread(self.tray.started.wait, 6) or self.tray.failed:
+                    raise RuntimeError('Tray unavailable')
+            self.status('Connected')
             report(f'Connected. {len(synced)} commands registered. Type /setup in your Discord text channel.')
             self.update_board.start()
         except Exception as exc:
-            report('Server setup failed: '+type(exc).__name__+'. Check that the app is installed on this server.')
+            self.setup_error = ('Could not start the Windows tray icon. Check setup and restart the bot.'
+                                if self.tray is not None and self.tray.failed else
+                                'Server setup failed. Check installation and server permissions.')
+            report(self.setup_error)
             await self.close()
 
     def save(self):
@@ -153,11 +204,13 @@ class Bot(discord.Client):
     async def gate(self,i):
         name = i.data.get('name')
         error = None
-        if not self.chosen or i.guild_id != self.chosen:
+        if self.exiting:
+            error = 'Brisket Bot is shutting down.'
+        elif not self.chosen or i.guild_id != self.chosen:
             error = 'This server is not configured.'
         elif name in HOST_COMMANDS and i.user.id != self.host:
             error = 'Only the app owner can manage this cook.'
-        elif name not in ('setup','stop','help') and (
+        elif name not in ('setup','stop','help','shutdown') and (
                 not self.session or i.channel_id != self.session['channel']):
             error = 'Use the host’s designated brisket channel. The host can run /setup there.'
         if error:
@@ -482,6 +535,6 @@ def register(bot):
             '/history · past cooks and recaps  /compare · overlay probe graphs\n'
             '/alltime · wins and badges  /badges · your achievements\n'
             'Host · /setup to share, /details for prep, /check for reminders, /finish to rest, '
-            '/reveal to show photos and open star ratings, /stop to pause.\n'
+            '/reveal to show photos and open star ratings, /stop to pause, /shutdown to disconnect.\n'
             'Check alerts mention the host. Photos, notes, IDs, guesses and votes are stored locally. '
             'Ratings show an aggregate. No smoker controls.',ephemeral=True)

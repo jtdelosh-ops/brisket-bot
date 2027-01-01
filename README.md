@@ -39,6 +39,28 @@ Before sharing, **Mark pulled** freezes elapsed time and starts a rest timer loc
 5. If needed, use **Open Discord invite**, select your server and approve installation. Choose the server in the local picker and register commands there. This updates that app’s server commands. Use a dedicated application.
 6. In a regular text channel your friends can see, type **/setup** and enter the actual cook start in 24-hour time on the smoker PC, for example **05:00**. Use the most recent occurrence in the past 24 hours. Only the app owner can manage the cook. This publishes the dashboard plus automatic milestone and stall messages in that channel.
 
+## Windows desktop and tray
+
+Run **CREATE-DESKTOP-SHORTCUT.cmd** once. The **Brisket Bot** desktop shortcut opens a launcher with three independent choices. Closing the launcher leaves the tools you opened running.
+
+- **Brisket Bot** opens the masked Discord sign-in. Pick your server. The tray icon appears once the commands are registered. Look in the hidden icons menu by the clock if needed.
+- **Smoker monitor** opens SmartHQ sign-in and a console for device selection. Keep the console open while logging. Use Ctrl+C there to stop collection. This button and **RUN-MONITOR.cmd** share a single-instance lock. Let any older monitor finish before switching versions.
+- **Cook clock** opens the local elapsed timer. It can run independently of Discord.
+
+Right-click the tray icon for connection status, both dashboards and these controls. Double-click the icon to jump to the shared Discord message.
+
+| Control | Effect |
+| --- | --- |
+| Open Discord dashboard | Opens the current shared message in your browser. Use **/setup** first if sharing is paused. |
+| Open local dashboard | Opens the monitor’s local HTML page. Check the timestamps if the monitor has stopped. |
+| Restart bot | Confirms, disconnects and creates a fresh Discord client using the same in-memory sign-in and server. The bot reloads saved cook data. To load newly installed code, shut down and relaunch instead. |
+| Manage saved token | Confirm saving the current authenticated token or forgetting its Windows copy. Neither action changes the active connection. To change bot accounts, shut down and sign in again. |
+| Shut down bot | Confirms, lets the current cook update finish, removes the tray icon and disconnects. |
+
+The app owner can also run **/shutdown** in the selected Discord server, even without an active dashboard. Choose **Shut down bot** or **Cancel** in the private prompt within 45 seconds. Closing the prompt or letting it expire leaves the bot running.
+
+**/stop** pauses sharing while the bot stays online. **/shutdown** leaves the dashboard and saved cook in place. A previously enabled session resumes at the next login. Dashboard updates and reminders stop while offline. Both commands leave the smoker, monitor and clock alone. You need local access to start the bot again.
+
 ## Remember your Discord bot token on Windows
 
 1. Run **RUN-BRISKET-BOT.cmd**. Paste the Discord bot token into the masked field. Leave **Remember token** unchecked for a one-time login.

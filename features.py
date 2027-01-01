@@ -11,7 +11,7 @@ import journal
 import photos
 from cook import TEAL, card, duration
 
-HOST_COMMANDS = {'setup', 'stop', 'finish', 'details', 'check', 'reveal'}
+HOST_COMMANDS = {'setup', 'stop', 'finish', 'details', 'check', 'reveal', 'shutdown'}
 QUIET = discord.AllowedMentions.none()
 STALE = 'This control is no longer active. Use the current dashboard.'
 
@@ -24,6 +24,32 @@ def matches(bot, i, original):
 
 def identity(s):
     return s['cook'], s['message']
+
+
+class ShutdownPanel(discord.ui.View):
+    """Short-lived owner confirmation. No changes to the saved cook."""
+    def __init__(self, bot, channel_id):
+        super().__init__(timeout=45)
+        self.bot = bot
+        self.channel_id = channel_id
+
+    async def decide(self, i, confirmed):
+        if (self.is_finished() or self.bot.exiting or i.guild_id != self.bot.chosen
+                or i.channel_id != self.channel_id or i.user.id != self.bot.host):
+            return await i.response.send_message('This confirmation is unavailable.',ephemeral=True)
+        self.stop()
+        text = 'Shutting down Brisket Bot. The smoker monitor is unchanged.' if confirmed else 'Shutdown canceled.'
+        await i.response.edit_message(content=text,view=None)
+        if confirmed:
+            await self.bot.request_exit()
+
+    @discord.ui.button(label='Shut down bot', style=discord.ButtonStyle.danger)
+    async def confirm(self,i,button):
+        await self.decide(i,True)
+
+    @discord.ui.button(label='Cancel', style=discord.ButtonStyle.secondary)
+    async def cancel(self,i,button):
+        await self.decide(i,False)
 
 
 class RatingButton(discord.ui.Button):
@@ -115,6 +141,13 @@ def check_log(s):
 
 def register_features(bot):
     tree = bot.tree
+
+    @tree.command(name='shutdown',description='Owner • Disconnect Brisket Bot on the host PC after confirmation.')
+    async def shutdown(i:discord.Interaction):
+        await i.response.send_message(
+            'Shut down Brisket Bot? Updates and reminders will stop until the app is reopened. '
+            'The cook stays saved. Confirm within 45 seconds.',
+            view=ShutdownPanel(bot,i.channel_id),ephemeral=True)
 
     @tree.command(name='check', description='Host • Record tenderness and set a check reminder or confirm a pull.')
     async def check(i:discord.Interaction):

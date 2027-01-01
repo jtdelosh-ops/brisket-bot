@@ -165,12 +165,12 @@ class Commands(unittest.IsolatedAsyncioTestCase):
     async def test_access(self):
         self.assertEqual({c.name for c in self.b.tree.get_commands()},
                          {'setup','stop','finish','guess','graph','brisket','howlong','stall','leaderboard',
-                          'help','check','details','reveal','history','compare','alltime','badges'})
+                          'help','check','details','reveal','history','compare','alltime','badges','shutdown'})
         self.assertIsNone(self.b.tree.get_command('eta'))
         self.assertEqual(self.b.intents.value,1)
         self.assertFalse(await self.call('brisket'))
         self.i.user.id=21
-        for cmd in ('stop','setup','finish','details','check','reveal'):
+        for cmd in ('stop','setup','finish','details','check','reveal','shutdown'):
             self.assertFalse(await self.call(cmd))
         self.i.user.id=20
         self.assertTrue(await self.call('setup','05:00'))
